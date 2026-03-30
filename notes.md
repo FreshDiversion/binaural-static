@@ -1,0 +1,1 @@
+https://www.rtl-sdr.com/rtl-sdr-quick-start-guide/

@@ -123,7 +123,7 @@ def parse_args():
     p.add_argument("--freq", type=float, default=300e6, help="SDR center frequency in Hz (default: 300 MHz)")
     p.add_argument("--gain", type=float, default=49.6, help="SDR gain in dB (default: 49.6)")
     p.add_argument("--carrier", type=float, default=432.0, help="Binaural carrier frequency in Hz (default: 432)")
-    p.add_argument("--mix", type=float, default=0.05, help="Tone/noise blend 0=pure static, 1=pure tone (default: 0.05)")
+    p.add_argument("--mix", type=float, default=1.0, help="AM depth 0=pure unmodulated static, 1=full ring modulation (default: 1.0)")
     p.add_argument("--loop-duration", type=float, default=1200, help="Journey cycle length in seconds (default: 1200)")
     p.add_argument("--freq-min", type=float, default=5.0, help="Lowest beat frequency / Theta in Hz (default: 5.0)")
     p.add_argument("--freq-max", type=float, default=9.0, help="Highest beat frequency / Alpha in Hz (default: 9.0)")
@@ -144,12 +144,21 @@ def main():
     FREQ_MAX_SDR = 1766e6
 
     # ── Import RTL-SDR ──────────────────────────────────────────
+    # Python 3.8+ no longer searches CWD for DLLs; add script dir explicitly
+    if IS_WINDOWS and hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(os.path.dirname(os.path.abspath(__file__)))
+
     try:
         from rtlsdr import RtlSdr
-    except ImportError:
-        print("ERROR: pyrtlsdr not installed.")
-        print("  pip install pyrtlsdr")
-        print("  Also ensure librtlsdr is installed (Zadig on Windows).")
+    except ImportError as e:
+        if "DLL" in str(e) or "library" in str(e).lower():
+            print("ERROR: Could not load rtlsdr native library.")
+            print("  Ensure rtlsdr.dll and libusb-1.0.dll are next to this script,")
+            print("  or install the WinUSB driver via Zadig.")
+        else:
+            print("ERROR: pyrtlsdr not installed.")
+            print("  pip install pyrtlsdr")
+            print("  Also ensure librtlsdr is installed (Zadig on Windows).")
         sys.exit(1)
 
     # ── Import sounddevice ──────────────────────────────────────
@@ -208,7 +217,7 @@ def main():
     # ── Audio setup ─────────────────────────────────────────────
     print(f"\nAudio configuration:")
     print(f"  Carrier: {args.carrier:.1f} Hz")
-    print(f"  Tone/noise mix: {args.mix:.2f}")
+    print(f"  AM depth: {args.mix:.2f}  (0=pure static, 1=full ring modulation)")
     print(f"  Journey: {args.loop_duration / 60:.0f}-min loop, "
           f"{args.freq_min:.1f} – {args.freq_max:.1f} Hz beat range")
     print(f"  Buffer: {args.buffer} samples")
@@ -245,18 +254,14 @@ def main():
             # Smooth transition
             audio_state["beat_freq"] = audio_state["beat_freq"] * 0.99 + target * 0.01
 
-            # Generate time array for this buffer
+            # AM modulators at the two carrier frequencies
+            # These modulate the noise — they are never heard directly as tones
             t = np.arange(frames) / AUDIO_SAMPLE_RATE
             base_freq = args.carrier
+            beat = audio_state["beat_freq"]
 
-            # Phase-continuous carrier tones
-            left_carrier = np.sin(
-                2 * np.pi * base_freq * t + audio_state["phase_left"]
-            )
-            right_carrier = np.sin(
-                2 * np.pi * (base_freq + audio_state["beat_freq"]) * t
-                + audio_state["phase_right"]
-            )
+            am_left  = np.sin(2 * np.pi * base_freq * t + audio_state["phase_left"])
+            am_right = np.sin(2 * np.pi * (base_freq + beat) * t + audio_state["phase_right"])
 
             # Update phases for continuity
             audio_state["phase_left"] = (
@@ -265,14 +270,10 @@ def main():
             ) % (2 * np.pi)
             audio_state["phase_right"] = (
                 audio_state["phase_right"]
-                + 2
-                * np.pi
-                * (base_freq + audio_state["beat_freq"])
-                * frames
-                / AUDIO_SAMPLE_RATE
+                + 2 * np.pi * (base_freq + beat) * frames / AUDIO_SAMPLE_RATE
             ) % (2 * np.pi)
 
-            # Blend RF noise with carrier tones
+            # Ring-modulate RF static with carrier — binaural beat from noise, no pure tone
             if audio_state["cosmic_samples"] is not None:
                 rf_samples = audio_state["cosmic_samples"]
 
@@ -286,22 +287,17 @@ def main():
                     rf_real = rf_real / (np.max(np.abs(rf_real)) + 1e-10)
                     rf_imag = rf_imag / (np.max(np.abs(rf_imag)) + 1e-10)
 
-                    # I → left, Q → right (natural stereo from IQ)
-                    left_noise = rf_real * 0.4
-                    right_noise = rf_imag * 0.4
-
-                    # Blend: mix=0 → pure static, mix=1 → pure tone
-                    left = args.mix * 0.15 * left_carrier + (1 - args.mix) * left_noise
-                    right = (
-                        args.mix * 0.15 * right_carrier + (1 - args.mix) * right_noise
-                    )
+                    # mix=0 → pure unmodulated static, mix=1 → full ring modulation
+                    depth = args.mix
+                    left  = rf_real * (1.0 - depth + depth * am_left)  * 0.4
+                    right = rf_imag * (1.0 - depth + depth * am_right) * 0.4
                 else:
-                    left = 0.15 * left_carrier
-                    right = 0.15 * right_carrier
+                    left  = np.zeros(frames)
+                    right = np.zeros(frames)
             else:
-                # No RF data yet — pure tones
-                left = 0.15 * left_carrier
-                right = 0.15 * right_carrier
+                # No RF data yet — silence
+                left  = np.zeros(frames)
+                right = np.zeros(frames)
 
             outdata[:, 0] = left
             outdata[:, 1] = right
