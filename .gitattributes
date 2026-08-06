@@ -1,0 +1,11 @@
+# Normalize line endings: repo stores LF, Windows checks out CRLF.
+# Added after a Windows->macOS transfer produced whole-file CRLF diffs.
+* text=auto
+
+# Windows-native scripts keep CRLF everywhere
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Shell scripts keep LF everywhere
+*.sh text eol=lf
